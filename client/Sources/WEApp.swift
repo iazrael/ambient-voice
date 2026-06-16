@@ -40,6 +40,18 @@ struct WEApp {
             return
         }
 
+        // 会议摘要评估：WE --bench-summary <manifest.jsonl> [--output-dir results/]
+        if CommandLine.arguments.contains("--bench-summary") {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            Task {
+                await SummaryBenchmark.run()
+                app.terminate(nil)
+            }
+            app.run()
+            return
+        }
+
         // 评估模式：WE --bench-meeting <wav-file> [--locale zh-CN] [--output result.json]
         if CommandLine.arguments.contains("--bench-meeting") {
             let app = NSApplication.shared

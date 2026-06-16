@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 @MainActor
 final class StatusBarController: NSObject, NSMenuDelegate {
@@ -12,6 +13,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     // 会议模式
     private var meetingSession: MeetingSession?
     private let transcriptPanel = TranscriptPanelController()
+    private var summaryMenuItem: NSMenuItem?
     private var isMeetingActive: Bool { meetingSession?.isRunning ?? false }
 
     init(moduleManager: ModuleManager) {
@@ -133,6 +135,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             startMeeting.target = self
             menu.addItem(startMeeting)
         }
+
+        // 摘要：仅当有缓存的会议结果时可点
+        let summaryItem = NSMenuItem(
+            title: "生成最近一次会议的摘要",
+            action: #selector(generateSummary),
+            keyEquivalent: ""
+        )
+        summaryItem.target = self
+        summaryItem.isEnabled = hasAvailableMeeting
+        menu.addItem(summaryItem)
+        self.summaryMenuItem = summaryItem
 
         // 远程语音
         if remoteStatus != .idle {
@@ -301,6 +314,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 Logger.log("StatusBar", "Meeting exported: \(url.lastPathComponent)")
             }
 
+            // 仅当有 segment 时缓存（spec §6.1: 0 段会议不写 cache）
+            if !result.segments.isEmpty {
+                LastMeetingCache.shared.cache(result)
+            }
+
             self.setupMenu()
             self.updateMeetingIcon()
             Logger.log("StatusBar", "Meeting stopped, \(result.segments.count) segments, \(String(format: "%.0f", result.duration))s")
@@ -384,5 +402,117 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func openScreenRecordingSettings() {
         let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
         NSWorkspace.shared.open(url)
+    }
+
+    // MARK: - 会议摘要
+
+    private var hasAvailableMeeting: Bool {
+        LastMeetingCache.shared.lastResult != nil || MeetingExporter.findLatestMeetingFile() != nil
+    }
+
+    @objc private func generateSummary(_ sender: NSMenuItem) {
+        let result: MeetingResult
+        if let cacheResult = LastMeetingCache.shared.lastResult {
+            result = cacheResult
+        } else if let latestURL = MeetingExporter.findLatestMeetingFile(),
+                  let importedResult = MeetingExporter.importMarkdown(from: latestURL) {
+            result = importedResult
+            LastMeetingCache.shared.cache(result)
+        } else {
+            return
+        }
+
+        let segmentsCount = result.segments.count
+        let totalChars = result.segments.reduce(0) { $0 + $1.text.count }
+        Logger.log("Summary", "Generate triggered, segments=\(segmentsCount), totalChars=\(totalChars)")
+        Task { @MainActor in
+            await runSummaryFlow(for: result)
+        }
+    }
+
+    /// 摘要生成流程：菜单状态变化 → LLM 调用 → NSSavePanel → 恢复菜单
+    private func runSummaryFlow(for result: MeetingResult) async {
+        // 1) 进度态：原地修改菜单项
+        summaryMenuItem?.title = "正在生成摘要..."
+        summaryMenuItem?.isEnabled = false
+
+        // 2) LLM 调用
+        let summary = await SummaryClient.shared.summarize(segments: result.segments)
+
+        // 3) 失败：恢复 + 弹错
+        guard let summary, !summary.isEmpty else {
+            restoreSummaryMenuItem()
+            let alert = NSAlert()
+            alert.messageText = "生成摘要失败"
+            alert.informativeText = llmFailureHint()
+            alert.alertStyle = .warning
+            alert.runModal()
+            return
+        }
+
+        // 4) NSSavePanel
+        _ = await presentSavePanel(for: result, summary: summary)
+
+        // 5) 无论保存 / 取消，恢复菜单
+        restoreSummaryMenuItem()
+    }
+
+    private func presentSavePanel(for result: MeetingResult, summary: String) async -> Bool {
+        let panel = NSSavePanel()
+        panel.title = "保存会议摘要"
+        panel.prompt = "保存"
+        panel.nameFieldStringValue = MeetingSummaryWriter.defaultSummaryFileName(for: result.date)
+        if let mdType = UTType(filenameExtension: "md") {
+            panel.allowedContentTypes = [mdType]
+        }
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+
+        // 默认目录：上次保存目录 > Documents
+        if let last = UserDefaults.standard.url(forKey: "WE.summary.lastSaveDir") {
+            panel.directoryURL = last
+        } else {
+            panel.directoryURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        }
+
+        guard panel.runModal() == .OK, let url = panel.url else {
+            Logger.log("Summary", "Save panel cancelled")
+            return false
+        }
+
+        // 构造 + 写盘
+        let md = MeetingSummaryWriter.buildSummaryMarkdown(
+            result: result,
+            summary: summary,
+            generatedAt: Date()
+        )
+        guard MeetingSummaryWriter.write(md, to: url) else {
+            let alert = NSAlert()
+            alert.messageText = "保存失败"
+            alert.informativeText = "无法写入 \(url.path)。请检查目录权限或磁盘空间。"
+            alert.alertStyle = .warning
+            alert.runModal()
+            return false
+        }
+
+        // 记录新目录 + 在 Finder 高亮
+        UserDefaults.standard.set(panel.directoryURL, forKey: "WE.summary.lastSaveDir")
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+        return true
+    }
+
+    private func restoreSummaryMenuItem() {
+        summaryMenuItem?.title = "生成最近一次会议的摘要"
+        summaryMenuItem?.isEnabled = hasAvailableMeeting
+    }
+
+    private func llmFailureHint() -> String {
+        let cfg = RuntimeConfig.shared.summaryConfig
+        let model = (cfg["model"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "<未配置>"
+        let enabled = cfg["enabled"] as? Bool ?? false
+        if !enabled {
+            return "summary.enabled = false。请打开 ~/.we/config.json 将 summary.enabled 设为 true。"
+        }
+        return "无法调用模型 \(model)。请确认模型服务已启动,且已运行:ollama pull \(model)"
     }
 }

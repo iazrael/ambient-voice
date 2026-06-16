@@ -28,8 +28,10 @@ final class ModelServer {
         serverConfig["endpoint"] as? String ?? "http://localhost:11434"
     }
 
-    private var model: String {
-        serverConfig["model"] as? String ?? "qwen3:0.6b"
+    /// 解析模型名：override 优先；为空则用 server 段默认
+    private func resolvedModel(_ override: String?) -> String {
+        if let m = override, !m.isEmpty { return m }
+        return serverConfig["model"] as? String ?? "qwen3:0.6b"
     }
 
     private var apiType: String {
@@ -106,7 +108,10 @@ final class ModelServer {
 
     func generate(
         prompt: String,
-        systemPrompt: String = "你是语音识别纠错助手。格式要求：修正语音识别错误，只输出修正后的最终文本，不要回答问题，不要改变原意，去掉语气词，修正标点符号。"
+        systemPrompt: String = "你是语音识别纠错助手。格式要求：修正语音识别错误，只输出修正后的最终文本，不要回答问题，不要改变原意，去掉语气词，修正标点符号。",
+        model: String? = nil,
+        timeout: TimeInterval? = nil,
+        maxTokens: Int? = nil
     ) async -> String? {
         // 如果状态不是 connected，先尝试一次快速健康检查
         if status != .connected {
@@ -121,29 +126,29 @@ final class ModelServer {
         let result: String?
         switch apiType {
         case "openai":
-            result = await generateOpenAI(prompt: prompt, systemPrompt: systemPrompt)
+            result = await generateOpenAI(prompt: prompt, systemPrompt: systemPrompt, model: model, timeout: timeout, maxTokens: maxTokens)
         default:
-            result = await generateOllama(prompt: prompt, systemPrompt: systemPrompt)
+            result = await generateOllama(prompt: prompt, systemPrompt: systemPrompt, model: model, timeout: timeout, maxTokens: maxTokens)
         }
         return result
     }
 
     // MARK: - Ollama API
 
-    private func generateOllama(prompt: String, systemPrompt: String) async -> String? {
+    private func generateOllama(prompt: String, systemPrompt: String, model: String?, timeout: TimeInterval?, maxTokens: Int?) async -> String? {
         let urlStr = endpoint.hasSuffix("/api/generate") ? endpoint : endpoint + "/api/generate"
         guard let url = URL(string: urlStr) else { return nil }
 
         let body: [String: Any] = [
-            "model": model,
+            "model": resolvedModel(model),
             "prompt": prompt,
             "system": systemPrompt,
             "stream": false,
             "think": false,
-            "options": ["temperature": 0, "num_predict": 256]
+            "options": ["temperature": 0, "num_predict": maxTokens ?? 256]
         ]
 
-        var request = URLRequest(url: url, timeoutInterval: timeout)
+        var request = URLRequest(url: url, timeoutInterval: timeout ?? self.timeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -163,23 +168,23 @@ final class ModelServer {
 
     // MARK: - OpenAI-compatible API
 
-    private func generateOpenAI(prompt: String, systemPrompt: String) async -> String? {
+    private func generateOpenAI(prompt: String, systemPrompt: String, model: String?, timeout: TimeInterval?, maxTokens: Int?) async -> String? {
         let urlStr = endpoint.contains("/v1/") ? endpoint : endpoint + "/v1/chat/completions"
         guard let url = URL(string: urlStr) else { return nil }
 
         let apiKey = serverConfig["api_key"] as? String ?? ""
 
         let body: [String: Any] = [
-            "model": model,
+            "model": resolvedModel(model),
             "messages": [
                 ["role": "system", "content": systemPrompt],
                 ["role": "user", "content": prompt]
             ],
             "temperature": 0,
-            "max_tokens": 256
+            "max_tokens": maxTokens ?? 256
         ]
 
-        var request = URLRequest(url: url, timeoutInterval: timeout)
+        var request = URLRequest(url: url, timeoutInterval: timeout ?? self.timeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !apiKey.isEmpty {

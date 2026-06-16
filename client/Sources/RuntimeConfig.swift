@@ -25,6 +25,11 @@ final class RuntimeConfig {
         values["polish"] as? [String: Any] ?? [:]
     }
 
+    /// 会议摘要配置（model + prompt + max_chars + timeout）
+    var summaryConfig: [String: Any] {
+        values["summary"] as? [String: Any] ?? [:]
+    }
+
     /// 模型下载配置
     var downloadsConfig: [String: Any] {
         values["downloads"] as? [String: Any] ?? [:]
@@ -74,6 +79,13 @@ final class RuntimeConfig {
                     "context_dictionary_enabled": false,
                     "context_dictionary_path": WEDataDir.correctionDictURL.path,
                     "context_ocr_enabled": false
+                ],
+                "summary": [
+                    "enabled": false,
+                    "system_prompt": "你是一个会议纪要助手。请基于以下会议转录内容,严格按照四个板块输出 Markdown:\n\n## 会议主题\n[一句话概括]\n\n## 要点提炼\n[3-7 条 bullet]\n\n## 行动项 / 待办\n[owner · action · due;没有则写「无」]\n\n## 决策\n[本会议达成的关键决策;没有则写「无」]\n\n要求:忠于原文,不臆造事实;语气词/寒暄忽略;若某板块原文无信息,明确写「无」。",
+                    "model": "qwen3:8b",
+                    "max_chars": 16000,
+                    "timeout": 60
                 ],
                 "distill": [
                     "enabled": false,
